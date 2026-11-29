@@ -7,7 +7,8 @@ blueprint:
     input_text helper (maximum length 255) for all persistent state. Create
     the two display sensors with the companion package or template blueprints. Temperatures
     must be in °C; configure the conversion from the cumulative meter to litres.
-    Use a dedicated helper for each automation instance. Version 1.2.1.
+    The daily minimum uses the last accepted reading of each completed draw.
+    Use a dedicated helper for each automation instance. Version 1.3.0.
   domain: automation
   author: Andre Kuehne
   source_url: https://github.com/andrekuehne/ha_cold_water_temperature/blob/main/blueprints/automation/cold_water_temperature.yaml
@@ -150,7 +151,10 @@ blueprint:
       input:
         flow_pause:
           name: End water-use session after no volume increase
-          description: A flow pause resets flushing; it is not a receiver outage.
+          description: >-
+            A fresh observation beyond this pause completes the draw and commits
+            its last accepted reading to today's minimum. It also resets flushing.
+            Reception gaps discard unfinished draws instead.
           default: 150
           selector:
             number: {min: 30, max: 1800, step: 1, unit_of_measurement: s, mode: box}
@@ -238,6 +242,7 @@ actions:
         {% set day = now().strftime('%Y%m%d') | int %}
         {% set raw = states(helper_entity) | from_json(default={}) %}
         {% set old = raw if raw is mapping and raw.get('v') == 1 else {} %}
+        {% set migration = 'm' not in old %}
         {% set settings = [flush | float, tolerance | float, span | int,
                       pause | int, timeout | int, fresh_hours | float, volume_factor | float,
                       confirmation_span | int if sampling_mode == 'batch' else 0,
@@ -254,6 +259,8 @@ actions:
         {% if d is not sequence or d is string or d | length != 3
               or d[0] != day or not is_number(d[2]) %}{% set d = [day, none, 0] %}{% endif %}
         {% if d[1] is not none and not is_number(d[1]) %}{% set d = [day, none, 0] %}{% endif %}
+        {# Legacy daily minima contain intermediate estimates, not completed draws. #}
+        {% if migration %}{% set d = [day, none, 0] %}{% endif %}
         {% set q0 = old.get('q', []) %}
         {% set checked = namespace(q=[]) %}
         {% if q0 is sequence and q0 is not string and q0 is not mapping %}
@@ -279,6 +286,7 @@ actions:
              f=old.get('f', 0) | int(0), l=old.get('l', 0) | float(0),
              b=old.get('b', 0) | int(0), z=old.get('z', 0) | int(0),
              h=old.get('h', 1 if idle_hours | float > 0 else 0) | int(1),
+             m=1 if old.get('m') == 1 and a | length == 2 else 0,
              q=checked.q, a=a, d=d, accepted=none, accepted_at=0) %}
         {# h: 0=unguarded, 1=armed, >1=first flow time of guarded session. #}
         {% if idle_hours | float <= 0 %}
@@ -302,11 +310,22 @@ actions:
              and volume | float >= 0 and volume | float * volume_factor | float <= 1000000000000
              and received > 0 and -5 <= now_s - received <= timeout | int %}
         {% set config_changed = old.get('c') != cfg %}
-        {% set restart = event_kind in ['reset', 'invalid'] or config_changed %}
+        {% set restart = event_kind in ['reset', 'invalid'] or config_changed or migration %}
         {% set gap = s.r > 0 and received - s.r > timeout | int %}
+        {# Commit once, before a new draw can replace the previous last-flow time.
+           A received dataset must prove the pause; wall-clock waiting alone is insufficient. #}
+        {% if not restart and available and not gap and s.b == 1 and s.m == 1
+              and s.f > 0 and received - s.f > pause | int
+              and (volume | float * volume_factor | float) | round(3) >= s.p %}
+          {% if as_local(as_datetime(s.a[0])).strftime('%Y%m%d') | int == day %}
+            {% set minimum = s.a[1] if s.d[1] is none else [s.d[1], s.a[1]] | min %}
+            {% set s.d = [day, minimum, s.d[2] | int + 1] %}
+          {% endif %}
+          {% set s.m = 0 %}
+        {% endif %}
         {% if restart or not available or gap %}
           {% if s.b or restart %}{% set s.z = now_s %}{% endif %}
-          {% set s.b = 0 %}{% set s.f = 0 %}{% set s.l = 0 %}{% set s.q = [] %}
+          {% set s.b = 0 %}{% set s.f = 0 %}{% set s.l = 0 %}{% set s.q = [] %}{% set s.m = 0 %}
           {% if idle_hours | float > 0 %}{% set s.h = 1 %}{% endif %}
           {% set s.r = 0 %}
         {% endif %}
@@ -324,7 +343,7 @@ actions:
             {% set s.p = litres %}
             {% if delta < 0 %}
               {# Counter reset: this value is the new baseline, not negative flow. #}
-              {% set s.f = 0 %}{% set s.l = 0 %}{% set s.q = [] %}
+              {% set s.f = 0 %}{% set s.l = 0 %}{% set s.q = [] %}{% set s.m = 0 %}
               {% if idle_hours | float > 0 %}{% set s.h = 1 %}{% endif %}
             {% elif delta > 0 %}
               {% set flow_at = as_timestamp(v_state.last_updated, now_s) | int %}
@@ -379,10 +398,7 @@ actions:
         {% if s.accepted is not none %}
           {% set s.h = 0 %}
           {% set s.a = [s.accepted_at, s.accepted] %}
-          {% if as_local(as_datetime(s.accepted_at)).strftime('%Y%m%d') | int == day %}
-            {% set minimum = s.accepted if s.d[1] is none else [s.d[1], s.accepted] | min %}
-            {% set s.d = [day, minimum, s.d[2] | int + 1] %}
-          {% endif %}
+          {% set s.m = 1 %}
         {% endif %}
         {% if s.f > 0 and now_s - s.f > pause | int %}
           {% set s.l = 0 %}{% set s.q = [] %}
@@ -398,7 +414,7 @@ actions:
           {% endif %}
         {% endif %}
         {{ {'v':1,'p':s.p,'r':s.r,'f':s.f,'l':s.l,'b':s.b,'z':s.z,
-            'h':s.h,'q':encoded_q.q,'a':s.a,'d':s.d,'c':cfg} }}
+            'h':s.h,'m':s.m,'q':encoded_q.q,'a':s.a,'d':s.d,'c':cfg} }}
   - variables:
       encoded_state: "{{ next_state | to_json | replace(', ', ',') | replace(': ', ':') }}"
   - if:

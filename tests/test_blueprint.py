@@ -130,8 +130,130 @@ class Harness:
             self.advance(step,event='packet')
             seconds-=step
 
+    def finish_draw(self):
+        self.idle_for(max(1,self.s['f']+self.variables['pause']+1-self.t))
+        return self.s
+
 
 class BlueprintTests(unittest.TestCase):
+    def test_daily_minimum_uses_last_accepted_reading_of_completed_draw(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=11)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        self.assertEqual(h.s['a'][1],11)
+        self.assertEqual(h.s['m'],1)
+        self.assertEqual(h.s['d'],[20261020,None,0])
+        h.advance(20,volume=1.010,temperature=11.6)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        self.assertEqual(h.s['a'][1],11.6)
+        self.assertEqual(h.s['d'],[20261020,None,0])
+        h.finish_draw()
+        self.assertEqual(h.s['d'],[20261020,11.6,1])
+        self.assertEqual(h.s['m'],0)
+        h.idle_for(240)
+        self.assertEqual(h.s['d'],[20261020,11.6,1])
+
+    def test_daily_minimum_is_across_completed_draws_not_intermediate_windows(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=12)
+        h.advance(20,event='packet');h.advance(20,event='packet');h.finish_draw()
+        self.assertEqual(h.s['d'],[20261020,12,1])
+        h.advance(20,volume=1.010,temperature=11)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        self.assertEqual(h.s['d'],[20261020,12,1])
+        h.advance(20,volume=1.015,temperature=11.6)
+        h.advance(20,event='packet');h.advance(20,event='packet');h.finish_draw()
+        self.assertEqual(h.s['d'],[20261020,11.6,2])
+        h.advance(20,volume=1.020,temperature=12.5)
+        h.advance(20,event='packet');h.advance(20,event='packet');h.finish_draw()
+        self.assertEqual(h.s['d'],[20261020,11.6,3])
+
+    def test_new_draw_after_pause_finalizes_previous_draw_before_accepting_new_one(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        h.advance(120,volume=1.010,temperature=15)
+        self.assertEqual(h.s['d'],[20261020,14,1])
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        self.assertEqual(h.s['a'][1],15)
+        self.assertEqual(h.s['d'],[20261020,14,1])
+        h.finish_draw()
+        self.assertEqual(h.s['d'],[20261020,14,2])
+
+    def test_wall_clock_pause_without_received_evidence_does_not_finalize(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        h.advance(111,receipt=False,event='tick')
+        self.assertEqual(h.s['m'],1)
+        self.assertEqual(h.s['d'],[20261020,None,0])
+        h.advance(10,event='packet')
+        self.assertEqual(h.s['d'],[20261020,14,1])
+
+    def test_gap_discards_unfinished_draw_but_keeps_held_temperature(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        accepted=h.s['a'][:]
+        h.advance(181,receipt=False,event='tick')
+        self.assertEqual(h.s['m'],0)
+        self.assertEqual(h.s['a'],accepted)
+        h.advance(20,event='packet');h.advance(160,event='packet')
+        self.assertEqual(h.s['d'],[20261020,None,0])
+
+    def test_counter_reset_after_pause_does_not_commit_unfinished_draw(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        h.advance(120,volume=.001,event='packet')
+        self.assertEqual(h.s['m'],0)
+        self.assertEqual(h.s['d'],[20261020,None,0])
+
+    def test_restart_discards_unfinished_draw_and_preserves_completed_results(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet');h.finish_draw()
+        h.advance(20,volume=1.010,temperature=13)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        self.assertEqual(h.s['a'][1],13)
+        h.advance(1,event='reset')
+        self.assertEqual(h.s['m'],0)
+        self.assertEqual(h.s['d'],[20261020,14,1])
+        h.advance(20,event='packet');h.advance(160,event='packet')
+        self.assertEqual(h.s['d'],[20261020,14,1])
+
+    def test_unavailable_event_discards_pending_draw_without_committing(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        h.advance(1,event='invalid')
+        h.advance(20,event='packet');h.advance(160,event='packet')
+        self.assertEqual(h.s['d'],[20261020,None,0])
+
+    def test_prior_day_pending_draw_is_not_counted_as_today(self):
+        h=Harness(mode='batch');h.establish()
+        h.t=int(datetime(2026,10,20,23,58,tzinfo=TZ).timestamp())
+        h.advance(1,event='packet')
+        h.advance(20,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        accepted=h.s['a'][:]
+        h.finish_draw()
+        self.assertEqual(h.s['d'],[20261021,None,0])
+        self.assertEqual(h.s['m'],0)
+        self.assertEqual(h.s['a'],accepted)
+
+    def test_draw_continuing_after_midnight_uses_its_last_measurement_date(self):
+        h=Harness(mode='batch');h.establish()
+        h.t=int(datetime(2026,10,20,23,58,tzinfo=TZ).timestamp())
+        h.advance(1,event='packet')
+        h.advance(20,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        h.advance(80,volume=1.010,temperature=14.5)
+        h.advance(20,event='packet');h.advance(20,event='packet')
+        self.assertEqual(h.s['d'],[20261021,None,0])
+        h.finish_draw()
+        self.assertEqual(h.s['d'],[20261021,14.5,1])
+
     def current_defaults(self):
         inputs={key:value for section in AUTOMATION['blueprint']['input'].values() for key,value in section['input'].items()}
         h=Harness(mode='batch')
@@ -166,6 +288,8 @@ class BlueprintTests(unittest.TestCase):
             self.assertEqual(h.s['a'],[])
         h.advance(20,event='packet')
         self.assertEqual(h.s['a'],[anchor,12.7])
+        self.assertEqual(h.s['d'][1],None)
+        h.finish_draw()
         self.assertEqual(h.s['d'][1],12.7)
 
     def test_longer_default_confirmation_rejects_one_minute_dip_after_large_batch(self):
@@ -203,6 +327,8 @@ class BlueprintTests(unittest.TestCase):
         anchor=h.t
         h.advance(20,event='packet');h.advance(20,event='packet')
         self.assertEqual(h.s['a'],[anchor,13.8])
+        self.assertEqual(h.s['d'],[20261020,None,0])
+        h.finish_draw()
         self.assertEqual(h.s['d'],[20261020,13.8,1])
         self.assertEqual(h.s['h'],0)
 
@@ -312,18 +438,44 @@ class BlueprintTests(unittest.TestCase):
         self.assertEqual(h.s['a'],accepted)
         self.assertEqual(h.s['l'],0)
 
-    def test_v11_migration_preserves_results_and_arms_guard(self):
+    def test_v11_migration_preserves_last_value_and_clears_legacy_daily_minimum(self):
         h=Harness(mode='batch');h.establish()
         h.advance(60,volume=1.008,temperature=13.5)
         h.advance(20,event='packet');h.advance(20,event='packet')
-        legacy=h.s.copy();legacy.pop('h');legacy['c']=legacy['c'][:8]
+        h.finish_draw()
+        legacy=h.s.copy();legacy.pop('h');legacy.pop('m');legacy['c']=legacy['c'][:8]
         h.states.set('input_text.state',json.dumps(legacy),h.t)
         h.variables['idle_hours']=3
         h.run('tick')
         self.assertEqual(h.s['h'],1)
         self.assertEqual(h.s['b'],0)
         self.assertEqual(h.s['a'],legacy['a'])
-        self.assertEqual(h.s['d'],legacy['d'])
+        self.assertEqual(h.s['d'],[20261020,None,0])
+
+    def test_v12_migration_clears_old_minimum_even_when_settings_are_identical(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet');h.finish_draw()
+        legacy=h.s.copy();legacy.pop('m');legacy['d']=[20261020,12.1,21]
+        h.states.set('input_text.state',json.dumps(legacy),h.t)
+        h.run('tick')
+        self.assertEqual(h.s['a'],legacy['a'])
+        self.assertEqual(h.s['d'],[20261020,None,0])
+        self.assertEqual(h.s['b'],0)
+        self.assertEqual(h.s['m'],0)
+        h.advance(20,event='packet')
+        h.advance(60,volume=1.010,temperature=14.5)
+        h.advance(20,event='packet');h.advance(20,event='packet');h.finish_draw()
+        h.advance(20,event='tick')
+        self.assertEqual(h.s['d'],[20261020,14.5,1])
+
+    def test_new_draw_without_acceptance_cannot_recommit_previous_held_value(self):
+        h=Harness(mode='batch');h.establish()
+        h.advance(60,volume=1.005,temperature=14)
+        h.advance(20,event='packet');h.advance(20,event='packet');h.finish_draw()
+        h.advance(20,volume=1.006,temperature=12)
+        h.finish_draw()
+        self.assertEqual(h.s['d'],[20261020,14,1])
 
     def test_guard_reception_gap_discards_jump_and_early_candidates(self):
         h=Harness(mode='batch',guard=True);h.qualify_guard()
@@ -366,7 +518,7 @@ class BlueprintTests(unittest.TestCase):
         self.assertEqual(h.s['a'],[])
         h.advance(20,event='packet')
         self.assertEqual(h.s['a'],[flow_time,13.6])
-        self.assertEqual(h.s['d'][2],1)
+        self.assertEqual(h.s['d'][2],0)
         for _ in range(8):
             h.advance(20,event='packet')
         self.assertEqual(h.s['d'][2],1)
@@ -478,7 +630,9 @@ class BlueprintTests(unittest.TestCase):
     def test_flush_and_stable_median(self):
         h=Harness();s=h.qualify()
         self.assertEqual(s['a'],[h.t,13.9])
-        self.assertEqual(s['d'],[20261020,13.9,1])
+        self.assertEqual(s['d'],[20261020,None,0])
+        h.finish_draw()
+        self.assertEqual(h.s['d'],[20261020,13.9,1])
         self.assertLessEqual(len(h.encoded),255)
 
     def test_idle_messages_do_not_count_or_repeat_acceptance(self):
@@ -569,7 +723,7 @@ class BlueprintTests(unittest.TestCase):
                 self.assertEqual(h.s['a'],[])
 
     def test_display_templates_compile_and_render(self):
-        h=Harness();h.qualify()
+        h=Harness();h.qualify();h.finish_draw()
         def render(template):
             value=h.env.from_string(template).render(helper_entity='input_text.state')
             if isinstance(value,str):

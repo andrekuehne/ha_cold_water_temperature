@@ -9,6 +9,8 @@
     state: '{% set s = states(helper_entity) | from_json(default={}) %} {{ s.get(''a'', [none, none])[1]
       if s is mapping and s.get(''a'', []) | length == 2 else none }}'
     attributes:
+      draw_pending: '{% set s = states(helper_entity) | from_json(default={}) %} {{ s is mapping and s.get(''m'',
+        0) == 1 }}'
       measured_at: '{% set s = states(helper_entity) | from_json(default={}) %} {{ as_datetime(s.a[0]).isoformat()
         if s is mapping and s.get(''a'', []) | length == 2 else none }}'
       age_hours: "{% set s = states(helper_entity) | from_json(default={}) %} {{ ((as_timestamp(now())\
@@ -44,6 +46,12 @@
     state: "{% set s = states(helper_entity) | from_json(default={}) %} {{ s.d[1] if s is mapping and\
       \ s.get('d', []) | length == 3\n     and s.d[0] == now().strftime('%Y%m%d') | int else none }}"
     attributes:
+      aggregation: last_accepted_per_completed_draw
+      draw_pending: '{% set s = states(helper_entity) | from_json(default={}) %} {{ s is mapping and s.get(''m'',
+        0) == 1 }}'
+      completed_draws: '{% set s = states(helper_entity) | from_json(default={}) %} {{ s.d[2] if s is
+        mapping and s.get(''d'', []) | length == 3 and s.d[0] == now().strftime(''%Y%m%d'') | int else
+        0 }}'
       date: '{{ now().date().isoformat() }}'
       accepted_readings: "{% set s = states(helper_entity) | from_json(default={}) %} {{ s.d[2] if s is\
         \ mapping and s.get('d', []) | length == 3\n     and s.d[0] == now().strftime('%Y%m%d') | int\

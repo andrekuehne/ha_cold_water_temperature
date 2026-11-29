@@ -14,7 +14,7 @@ One automation, one Text helper, and two output sensors:
 | --- | --- |
 | `input_text.incoming_water_state` | All persistent state as compact JSON; maximum length 255 |
 | `sensor.incoming_water_temperature` | Last accepted estimate; holds through idle periods and reception gaps |
-| `sensor.incoming_water_temperature_today` | Minimum accepted estimate today; unavailable until a reading qualifies |
+| `sensor.incoming_water_temperature_today` | Minimum of finalized draw results today; unavailable until a qualifying draw completes |
 | `automation.incoming_water_temperature_estimator` | Processes source changes and checks continuity |
 
 Blueprints do not create their companion helpers automatically. Install the helper and sensors first using either route below.
@@ -66,7 +66,8 @@ Temperature and volume should come from the same meter and be updated together. 
 5. The flushed reading and two subsequent fresh observations must span at least 90 seconds and stay within 0.2 °C. Identical temperatures in new packets count. Confirmation observations are spaced by at least half the configured confirmation time. Once confirmed, publish the temperature and timestamp of the original flushed reading, rather than a later warmed value. No further acceptance occurs without another volume increase.
 6. Any observed temperature excursion beyond the range rejects that window immediately, including observations between the spaced confirmation points. The window cannot slide into a later idle plateau: another volume increase is needed to open a new one. Reception failures, resets, and the flow-pause timeout also clear the window.
 7. Optional **strict mode** retains version 1.0 behavior: three post-flush volume-increase-confirmed temperatures spanning 90 seconds, within 0.2 °C, produce their median.
-8. The daily sensor keeps the minimum of accepted estimates and resets at local midnight. If Home Assistant misses midnight, a date guard clears yesterday's daily value on the next run.
+8. Accepted readings update the held sensor immediately and replace the pending result for the current draw. They do not update today's minimum yet. A fresh dataset proving a pause longer than the flow-pause setting completes the draw; its last accepted reading contributes once to the daily minimum. A new draw arriving after a confirmed pause finalizes the preceding draw before starting its own session.
+9. The daily sensor resets at local midnight. If Home Assistant misses midnight, a date guard clears yesterday's daily value on the next run. A completed draw is attributed to its last accepted measurement's date; an older measurement never becomes today's result merely because completion was observed after midnight.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -79,7 +80,7 @@ Temperature and volume should come from the same meter and be updated together. 
 | Guarded initial delay | 120 s | Exclude early readings; a volume increase at or after this delay must arrive |
 | Guarded confirmation | 90 s | Fresh-observation stability span after the volume and delay gates |
 | Strict settling span | 90 s | Used only in strict mode |
-| Flow pause | 150 s | No increase for longer ends the session and requires another flush |
+| Flow pause | 150 s | A received dataset beyond this pause completes the draw and requires another flush |
 | Reception timeout | 180 s | Missing receipt evidence invalidates the volume baseline |
 | Freshness | 24 h | Age threshold for the held sensor's `fresh` attribute |
 
@@ -101,15 +102,25 @@ A small handwash does not disarm the guard, even though it updates the last-flow
 
 The last observed flow time survives ordinary idle periods inside the same Text helper. Initial installation, upgrade from older state, a counter reset, or loss of the flow baseline starts guarded because continuous flow history is unknown. Restarting/reloading the automation or changing its settings also starts guarded. Set **Arm after no water use** to `0` to disable this behavior.
 
-The displayed last valid temperature remains held while guarding. Early guarded readings never update the held value or today's minimum. Existing accepted values and today's existing minimum are preserved on upgrade; historical readings are not reclassified. No additional helper, receipt timestamp recording, or integration dependency is required.
+The displayed last valid temperature remains held while guarding. Early guarded readings never update the held value or today's minimum. The held result is preserved across upgrades. Version 1.3 starts a new daily minimum on migration from the earlier aggregation rule, so intermediate legacy estimates cannot contaminate it. Historical Recorder data is not reclassified. No additional helper, receipt timestamp recording, or integration dependency is required.
 
 These thresholds are initial tunings, not a demonstrated calibration of the service pipe. A short draw after a long idle period may supply no new estimate; that is intentional.
 
+## Completed-draw aggregation
+
+Version 1.3 records **one daily contribution per completed water-use session**, using that session's last accepted stable temperature. For example, if accepted readings during a draw move from 14.0 °C to 14.6 °C, only 14.6 °C contributes to the daily minimum when the draw completes. The held sensor and its badge can show both accepted values while the draw is in progress.
+
+Completion requires a fresh received dataset whose timestamp is more than the configured flow pause after the last positive volume report. A wall-clock timer alone cannot complete a draw. With the default setting, expect the daily sensor to update around 150 seconds after the last volume increase, plus packet/processing delay. Identical temperatures and unchanged volume in that new dataset are valid completion evidence.
+
+A reception gap, unavailable source, counter reset, restart/reload, or settings change discards the unfinished contribution. Already finalized daily contributions survive those resets. The held last accepted temperature remains available even when its interrupted draw cannot contribute to the daily sensor. A later short draw without a new accepted reading cannot reuse an older draw's held value.
+
+The rule improves the early-reading bias of a running daily minimum without raising the flush threshold. It does not prove that the last accepted value is the true supply temperature, and it does not add coverage to days without a qualifying draw. Slow drift or sensor response can remain relevant.
+
 ## Outputs and history
 
-The held sensor exposes `measured_at`, `age_hours`, `fresh`, `reception_healthy`, `last_observed_at`, `status`, `flushed_litres`, `long_idle_guard`, and `last_flow_at`. `status: guarding` identifies an armed guard with healthy reception. Its value can remain present while `fresh` is false or reception is unhealthy. It is unavailable until the first accepted measurement; Home Assistant may omit its custom attributes while unavailable.
+The held sensor exposes `measured_at`, `age_hours`, `fresh`, `reception_healthy`, `last_observed_at`, `status`, `flushed_litres`, `long_idle_guard`, `last_flow_at`, and `draw_pending`. `status: guarding` identifies an armed guard with healthy reception. `draw_pending` indicates a qualified reading in an unfinished draw. Its value can remain present while `fresh` is false or reception is unhealthy. It is unavailable until the first accepted measurement; Home Assistant may omit its custom attributes while unavailable.
 
-The daily sensor exposes the local date, accepted-reading count, and last measurement time. A day without qualifying use is unavailable, rather than a warmed meter reading or yesterday's value. Acceptance counts are qualified estimates, not counts of independent draws. A flushed reading taken before midnight and confirmed after midnight updates the held sensor but is not counted toward the new day's minimum.
+The daily sensor exposes the local date, `completed_draws`, `draw_pending`, and `aggregation: last_accepted_per_completed_draw`. The legacy `accepted_readings` attribute remains as an alias for the completed-draw count. `last_measured_at` continues to expose the latest accepted measurement time, which can belong to an unfinished draw; it is not necessarily the timestamp of the daily minimum. A day without a completed qualifying draw is unavailable. A reading taken before midnight and finalized after midnight updates the held sensor but is not counted toward the new day's minimum.
 
 The held sensor intentionally has no statistics `state_class`, because averaging a stale held value would be misleading. The daily sensor uses `measurement`; for an annual daily-minimum chart, use **minimum** aggregation. Intraday means average a progressively falling daily minimum, rather than the actual incoming-water samples. Ensure Recorder includes the output sensors if you use include filters.
 
@@ -117,9 +128,9 @@ The held sensor intentionally has no statistics `state_class`, because averaging
 
 The automation runs queued and reads the helper inside its action sequence, preventing simultaneous sensor updates from overwriting each other's state. It writes only when the encoded state changes. Never share a state helper between automation instances.
 
-JSON version 1 uses: `p` prior volume in litres, `r` receipt time, `f` last flow time retained during ordinary idle, `l` session litres, `b` baseline flag, `z` reset time, `h` guard state, `q` pending confirmation data, `a` accepted `[time, temperature]`, `d` local date/minimum/count, and `c` settings. Guard state is `0` for unguarded, `1` for armed with no active guarded draw, or the guarded draw's first-flow timestamp. In batched mode, `q` holds `[anchor_offset, anchor_temperature, last_spaced_observation_offset, count, minimum, maximum]`; strict mode uses up to three `[offset, temperature]` pairs. Candidate time offsets are relative to `f`, keeping the state within 255 characters. Other times are Unix seconds. Settings indices 8–11 hold idle hours, guarded flush litres, initial delay, and guarded confirmation span; the original first eight positions stay compatible with the display sensors. Do not edit this internal state manually. Oversized state stops the run and preserves the previous helper value rather than truncating JSON.
+JSON version 1 uses: `p` prior volume in litres, `r` receipt time, `f` last flow time retained during ordinary idle, `l` session litres, `b` baseline flag, `z` reset time, `h` guard state, `m` pending-draw flag, `q` pending confirmation data, `a` accepted `[time, temperature]`, `d` local date/finalized minimum/completed-draw count, and `c` settings. When `m` is 1, `a` is also the current draw's pending daily contribution. The presence of `m` marks migration to completed-draw aggregation. Guard state is `0` for unguarded, `1` for armed with no active guarded draw, or the guarded draw's first-flow timestamp. In batched mode, `q` holds `[anchor_offset, anchor_temperature, last_spaced_observation_offset, count, minimum, maximum]`; strict mode uses up to three `[offset, temperature]` pairs. Candidate time offsets are relative to `f`, keeping the state within 255 characters. Other times are Unix seconds. Settings indices 8–11 hold idle hours, guarded flush litres, initial delay, and guarded confirmation span; the original first eight positions stay compatible with the display sensors. Do not edit this internal state manually. Oversized state stops the run and preserves the previous helper value rather than truncating JSON.
 
-Reloading automations or using **Run actions** deliberately resets the unfinished session and waits for fresh receipt evidence. It preserves the accepted result and today's minimum. The blueprint's source URL supports Home Assistant's **Re-import blueprint** workflow. Sensor YAML/template blueprint updates are separate from automation updates.
+Reloading automations or using **Run actions** deliberately resets the unfinished session and waits for fresh receipt evidence. It preserves the held accepted result and the current policy's finalized daily contributions. The blueprint's source URL supports Home Assistant's **Re-import blueprint** workflow. Sensor YAML/template blueprint updates are separate from automation updates.
 
 Version 1.1 defaults to batched mode and adds direct receipt-timestamp triggering. Existing instances automatically get the new defaults after re-import. The state migration discards unfinished work and preserves accepted values; companion sensors need no changes. Select strict mode to retain the previous qualification rule.
 
@@ -127,9 +138,11 @@ Version 1.2 adds the configurable long-idle guard, enabled by default. It starts
 
 Version 1.2.1 revises tuning after observed early cold pulses: normal flush 15 L, normal/guarded confirmation 90 seconds, and guard arming after one hour with a 15 L guarded flush. The guarded initial delay stays 120 seconds. A brief stable pulse can outlast a 30-second confirmation window, even after less than three hours idle. The new defaults favor fewer, better-flushed estimates; they remain configurable and are not a calibration guarantee. Explicit input overrides in an existing automation are preserved by re-import, so review those separately. Historical Recorder data is not rewritten by updating the blueprint.
 
+Version 1.3 changes daily aggregation to the last accepted result of each completed draw. Upgrading clears the legacy daily minimum and unfinished work once, while retaining the held temperature; today's sensor waits for the next completed qualifying draw. Existing sensor entities remain compatible for numeric display. Update the companion sensor package/template blueprints to expose the new aggregation and pending-draw attributes. No extra helper or receipt timestamp recording is required.
+
 ## Development
 
-The tests execute the shipped Jinja reducer, including guard thresholds, cold-dip exclusion, short-draw bypass prevention, guard release/rearming, state migration and size, coarse volume batches, unchanged-temperature packets, duplicate-run rejection, warming-window rejection, gap recovery, idle reception, counter resets, restart recovery, midnight rollover, strict stability checks, and dense updates.
+The tests execute the shipped Jinja reducer, including completed-draw minima, rejection of intermediate cold values, one-time finalization, fresh completion evidence, interrupted draws, midnight attribution, upgrade migration, helper size, guard thresholds, short-draw bypass prevention, coarse volume batches, unchanged-temperature packets, duplicate-run rejection, warming-window rejection, gap recovery, counter resets, strict stability checks, and dense updates.
 
 ```sh
 uv run python -m unittest discover -s tests -v

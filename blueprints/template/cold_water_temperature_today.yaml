@@ -1,7 +1,7 @@
 blueprint:
   name: Today’s minimum incoming water temperature
   description: Display sensor for the flow-qualified water-temperature automation. Reads its single Text
-    helper. Version 1.0.0.
+    helper. Minimum of the last accepted readings of completed draws. Version 1.3.0.
   domain: template
   author: Andre Kuehne
   source_url: https://github.com/andrekuehne/ha_cold_water_temperature/blob/main/blueprints/template/cold_water_temperature_today.yaml
@@ -32,6 +32,9 @@ sensor:
   state: "{% set s = states(helper_entity) | from_json(default={}) %} {{ s.d[1] if s is mapping and s.get('d',\
     \ []) | length == 3\n     and s.d[0] == now().strftime('%Y%m%d') | int else none }}"
   attributes:
+    aggregation: last_accepted_per_completed_draw
+    draw_pending: '{% set s = states(helper_entity) | from_json(default={}) %} {{ s is mapping and s.get(''m'', 0) == 1 }}'
+    completed_draws: "{% set s = states(helper_entity) | from_json(default={}) %} {{ s.d[2] if s is mapping and s.get('d', []) | length == 3 and s.d[0] == now().strftime('%Y%m%d') | int else 0 }}"
     date: '{{ now().date().isoformat() }}'
     accepted_readings: "{% set s = states(helper_entity) | from_json(default={}) %} {{ s.d[2] if s is\
       \ mapping and s.get('d', []) | length == 3\n     and s.d[0] == now().strftime('%Y%m%d') | int else\
